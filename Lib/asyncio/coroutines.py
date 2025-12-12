@@ -171,6 +171,7 @@ def iscoroutinefunction(func):
 # asyncio.iscoroutine.
 _COROUTINE_TYPES = (types.CoroutineType, types.GeneratorType,
                     collections.abc.Coroutine, CoroWrapper)
+# 用于缓存已判定为协程对象的类型，加速后续判断
 _iscoroutine_typecache = set()
 
 

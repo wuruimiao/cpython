@@ -182,12 +182,17 @@ def _interleave_addrinfos(addrinfos, first_address_family_count=1):
 
 
 def _run_until_complete_cb(fut):
+    # 该回调会在 future（即主协程任务）完成时被调用。
+    # 这样 run_until_complete 就能在 future 完成后安全返回结果或抛出异常。
     if not fut.cancelled():
+        # 如果 future 没有被取消，则尝试获取其异常对象。
         exc = fut.exception()
         if isinstance(exc, (SystemExit, KeyboardInterrupt)):
             # Issue #22429: run_forever() already finished, no need to
             # stop it.
+            # 说明事件循环已因主进程退出或中断而结束，无需再手动停止事件循环。
             return
+    # 停止事件循环
     futures._get_loop(fut).stop()
 
 
@@ -435,10 +440,37 @@ class BaseEventLoop(events.AbstractEventLoop):
         """
         self._check_closed()
         if self._task_factory is None:
+            # 没有自定义工厂，用 tasks.Task（即 asyncio.Task）包装协程对象，绑定当前事件循环。
             task = tasks.Task(coro, loop=self, name=name)
             if task._source_traceback:
                 del task._source_traceback[-1]
         else:
+            # 可设置自定义工厂，如：
+                # def my_task_factory(loop, coro):
+                #     # 可以返回自定义的 Task 子类，或带有特殊行为的 Task
+                #     return MyCustomTask(coro, loop=loop)
+                # loop.set_task_factory(my_task_factory)
+
+            # 作用：
+            # 插桩/监控：可以在自定义 Task 中插入日志、性能监控、调试信息等。如：
+                # class LoggingTask(asyncio.Task):
+                #     def __init__(self, coro, *, loop=None):
+                #         print(f"Task created: {coro}")
+                #         super().__init__(coro, loop=loop)
+                #     def _step(self, exc=None):
+                #         print(f"Task step: {self}")
+                #         super()._step(exc)
+
+                # def logging_task_factory(loop, coro):
+                #     return LoggingTask(coro, loop=loop)
+
+                # loop.set_task_factory(logging_task_factory)
+
+            # 扩展功能：如为 Task 增加额外属性、方法，或与第三方库集成。如：
+                # 某些异步框架（如 aiohttp、Sanic、Quart 等）可能会用自定义 Task 工厂来实现与自身调度、上下文、追踪等机制的集成。
+
+            # 兼容性适配：在某些框架或库中，可能需要对 Task 行为做特殊适配。
+            # 测试/Mock：单元测试时可用自定义 Task 替换标准实现，便于控制和断言。
             task = self._task_factory(self, coro)
             tasks._set_task_name(task, name)
 
@@ -519,17 +551,24 @@ class BaseEventLoop(events.AbstractEventLoop):
             raise RuntimeError('Executor shutdown has been called')
 
     def _asyncgen_finalizer_hook(self, agen):
+        # 当某个异步生成器对象被垃圾回收（即生命周期结束）时，Python 运行时会调用此钩子。
+        # 从 _asyncgens 集合中移除该生成器对象。
         self._asyncgens.discard(agen)
         if not self.is_closed():
+            # 如果事件循环未关闭，则线程安全地调度一个任务，自动调用该生成器的 aclose() 方法，确保其资源被正确释放（如触发 finally 块、关闭文件等）。
             self.call_soon_threadsafe(self.create_task, agen.aclose())
 
     def _asyncgen_firstiter_hook(self, agen):
+        # 当某个异步生成器（async generator）第一次被迭代（即 __anext__ 首次调用）时，Python 运行时会调用此钩子。
+        #
         if self._asyncgens_shutdown_called:
+            # 如果事件循环已经调用过 shutdown_asyncgens()，则发出警告，说明有新的异步生成器在事件循环关闭后被调度。
             warnings.warn(
                 f"asynchronous generator {agen!r} was scheduled after "
                 f"loop.shutdown_asyncgens() call",
                 ResourceWarning, source=self)
 
+        # 将该异步生成器对象加入事件循环的 _asyncgens 弱引用集合，便于后续统一关闭和管理。
         self._asyncgens.add(agen)
 
     async def shutdown_asyncgens(self):
@@ -586,30 +625,40 @@ class BaseEventLoop(events.AbstractEventLoop):
             raise RuntimeError(
                 'Cannot run the event loop while another loop is running')
 
+    # wrm：主循环，在封装task，设置task完成后的回调后执行
     def run_forever(self):
         """Run until stop() is called."""
+        # 确保事件循环未关闭且未正在运行，设置协程调试跟踪。
         self._check_closed()
         self._check_running()
         self._set_coroutine_origin_tracking(self._debug)
 
+        # 保存原有异步生成器钩子
         old_agen_hooks = sys.get_asyncgen_hooks()
         try:
+            # 设置线程 ID
             self._thread_id = threading.get_ident()
+            # 设置事件循环自己的钩子，便于管理异步生成器的生命周期。
+            # 这两个钩子配合，确保事件循环能自动追踪和安全关闭所有异步生成器，防止资源泄漏。
             sys.set_asyncgen_hooks(firstiter=self._asyncgen_firstiter_hook,
                                    finalizer=self._asyncgen_finalizer_hook)
-
+            # 设置当前运行循环
             events._set_running_loop(self)
+            # 主循环
             while True:
+                # 事件循环通过不断调用 self._run_once() 实现单次事件分发与调度。
                 self._run_once()
                 if self._stopping:
                     break
         finally:
+            # 循环结束后，重置状态，恢复原有异步生成器钩子。
             self._stopping = False
             self._thread_id = None
             events._set_running_loop(None)
             self._set_coroutine_origin_tracking(False)
             sys.set_asyncgen_hooks(*old_agen_hooks)
 
+    # wrm：asyncio.run初始化好事件循环后调用，入口2
     def run_until_complete(self, future):
         """Run until the Future is done.
 
@@ -621,20 +670,28 @@ class BaseEventLoop(events.AbstractEventLoop):
 
         Return the Future's result, or raise its exception.
         """
+        # 确保事件循环未关闭且未正在运行，否则抛出异常。
         self._check_closed()
         self._check_running()
 
+        # 如果传入的是协程对象，则用 ensure_future 包装成 Task；
+        # 如果本身就是 Future/Task，则直接使用。
         new_task = not futures.isfuture(future)
         future = tasks.ensure_future(future, loop=self)
+        # 设置日志标志，防止未完成任务被销毁时产生多余警告。
         if new_task:
             # An exception is raised if the future didn't complete, so there
             # is no need to log the "destroy pending task" message
             future._log_destroy_pending = False
 
+        # 当 future 完成时，回调 _run_until_complete_cb，
+        # 该回调会，1.给future加上异常信息，2.调用 loop.stop() 停止事件循环。
         future.add_done_callback(_run_until_complete_cb)
+        # 调用 run_forever()，事件循环会一直运行，直到 future 完成。
         try:
             self.run_forever()
         except:
+            # 如果期间发生异常，且 future 已完成且未取消，则主动消费异常，防止警告。
             if new_task and future.done() and not future.cancelled():
                 # The coroutine raised a BaseException. Consume the exception
                 # to not log a warning, the caller doesn't have access to the
@@ -643,9 +700,11 @@ class BaseEventLoop(events.AbstractEventLoop):
             raise
         finally:
             future.remove_done_callback(_run_until_complete_cb)
+        # 如果事件循环提前停止但任务未完成，抛出异常。
         if not future.done():
             raise RuntimeError('Event loop stopped before Future completed.')
 
+        # 返回最终结果，或抛出任务中的异常。
         return future.result()
 
     def stop(self):
@@ -1837,14 +1896,18 @@ class BaseEventLoop(events.AbstractEventLoop):
         'call_later' callbacks.
         """
 
+        # 定时任务清理
+        # 任务来自 call_at 调用
         sched_count = len(self._scheduled)
         if (sched_count > _MIN_SCHEDULED_TIMER_HANDLES and
             self._timer_cancelled_count / sched_count >
                 _MIN_CANCELLED_TIMER_HANDLES_FRACTION):
             # Remove delayed calls that were cancelled if their number
             # is too high
+            # 如果取消任务比例过高，重建堆
             new_scheduled = []
             for handle in self._scheduled:
+                # 优先清理已取消的定时任务（self._scheduled），避免堆积。
                 if handle._cancelled:
                     handle._scheduled = False
                 else:
@@ -1855,25 +1918,34 @@ class BaseEventLoop(events.AbstractEventLoop):
             self._timer_cancelled_count = 0
         else:
             # Remove delayed calls that were cancelled from head of queue.
+            # 否则只弹出队首已取消任务。
             while self._scheduled and self._scheduled[0]._cancelled:
                 self._timer_cancelled_count -= 1
                 handle = heapq.heappop(self._scheduled)
                 handle._scheduled = False
 
+        # 计算 selector 超时时间
         timeout = None
+        # 默认，没有任务，无限等待。
         if self._ready or self._stopping:
+            # 如果有就绪任务或循环即将停止，timeout=0（立即返回）。
             timeout = 0
         elif self._scheduled:
             # Compute the desired timeout.
+            # 如果有定时任务，计算距离最近定时任务的超时时间。
             when = self._scheduled[0]._when
             timeout = min(max(0, when - self.time()), MAXIMUM_SELECT_TIMEOUT)
 
+        # 阻塞等待 I/O 事件或超时。
         event_list = self._selector.select(timeout)
+        # 处理所有 I/O 事件（如 socket 可读写、信号等）。看 BaseSelectorEventLoop._process_events
         self._process_events(event_list)
         # Needed to break cycles when an exception occurs.
         event_list = None
 
         # Handle 'later' callbacks that are ready.
+        # 检查所有到期的定时任务（self._scheduled），
+        # 将到期的任务移入 self._ready 队列，等待本轮执行。
         end_time = self.time() + self._clock_resolution
         while self._scheduled:
             handle = self._scheduled[0]
@@ -1889,12 +1961,15 @@ class BaseEventLoop(events.AbstractEventLoop):
         # callbacks scheduled by callbacks run this time around --
         # they will be run the next time (after another I/O poll).
         # Use an idiom that is thread-safe without using locks.
+        # 执行就绪回调
         ntodo = len(self._ready)
         for i in range(ntodo):
+            # 依次弹出 self._ready 队列中的所有回调（Handle），并执行。
             handle = self._ready.popleft()
             if handle._cancelled:
                 continue
             if self._debug:
+                # 若 debug 模式，记录慢回调日志。
                 try:
                     self._current_handle = handle
                     t0 = self.time()
@@ -1906,6 +1981,7 @@ class BaseEventLoop(events.AbstractEventLoop):
                 finally:
                     self._current_handle = None
             else:
+                # 见 Handle._run
                 handle._run()
         handle = None  # Needed to break cycles when an exception occurs.
 

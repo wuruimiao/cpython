@@ -217,6 +217,7 @@ class Future:
         self.__log_traceback = False
         return self._exception
 
+    # wrm：future完成时回调
     def add_done_callback(self, fn, *, context=None):
         """Add a callback to be run when the future becomes done.
 
@@ -224,9 +225,13 @@ class Future:
         the future is already done when this is called, the callback is
         scheduled with call_soon.
         """
+        # 可选参数 context 用于上下文变量（如 contextvars），若未指定则自动复制当前上下文。
         if self._state != _PENDING:
+            # 即 Future 已完成，无论是正常、异常还是取消
+            # 则立即通过事件循环的 call_soon 安排回调执行。
             self._loop.call_soon(fn, self, context=context)
         else:
+            # 将回调和上下文保存到 _callbacks 列表，等 Future 完成时统一调度。
             if context is None:
                 context = contextvars.copy_context()
             self._callbacks.append((fn, context))

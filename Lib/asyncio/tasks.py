@@ -72,6 +72,8 @@ def _set_task_name(task, name):
             set_name(name)
 
 
+# wrm: ensure_future，最终封装协程对象：async def a():...; a()
+# Task 的本质是“驱动协程对象执行，直到完成”。
 class Task(futures._PyFuture):  # Inherit Python Task implementation
                                 # from a Python Future implementation.
 
@@ -105,12 +107,18 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
         else:
             self._name = str(name)
 
+        # 记录协程、上下文、事件循环等。
         self._must_cancel = False
         self._fut_waiter = None
         self._coro = coro
         self._context = contextvars.copy_context()
 
+        # 立即将 self.__step 调度到事件循环，开始驱动协程执行。
+        # 事件循环每次调度 Task 时，都会调用 __step方法，推进协程执行一步（send/throw）。
+        # 如果协程挂起（yield/await 了 Future），Task 会注册回调，等 Future 完成后继续推进。
+        # 如果协程结束（StopIteration），Task 设置自身结果；如抛异常，则设置异常。
         self._loop.call_soon(self.__step, context=self._context)
+        # 注册到全局任务集合 _all_tasks。
         _register_task(self)
 
     def __del__(self):
@@ -138,6 +146,7 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
     def set_name(self, value):
         self._name = str(value)
 
+    # 禁止外部直接设置 Task 结果，必须由协程自身完成。
     def set_result(self, result):
         raise RuntimeError('Task does not support set_result operation')
 
@@ -198,6 +207,7 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
         terminates with a CancelledError exception (even if cancel()
         was not called).
         """
+        # 请求取消 Task，会在下次调度时抛出 CancelledError 到协程内部。
         self._log_traceback = False
         if self.done():
             return False
@@ -213,26 +223,33 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
         return True
 
     def __step(self, exc=None):
+        # 推进协程执行一步，是 Task 调度的核心。
         if self.done():
+            # 如果 Task 已完成，抛出异常。
             raise exceptions.InvalidStateError(
                 f'_step(): already done: {self!r}, {exc!r}')
         if self._must_cancel:
+            # 如果有取消请求，准备抛出 CancelledError。
             if not isinstance(exc, exceptions.CancelledError):
                 exc = self._make_cancelled_error()
             self._must_cancel = False
         coro = self._coro
         self._fut_waiter = None
 
+        # 进入当前 Task 上下文
         _enter_task(self._loop, self)
         # Call either coro.throw(exc) or coro.send(None).
         try:
             if exc is None:
                 # We use the `send` method directly, because coroutines
                 # don't have `__iter__` and `__next__` methods.
+                # 如果没有异常，coro.send(None) 推进协程一步。
                 result = coro.send(None)
             else:
+                # 如果有异常，coro.throw(exc) 抛入协程。
                 result = coro.throw(exc)
         except StopIteration as exc:
+            # 协程正常结束，设置 Task 结果。即函数正常走到了 return
             if self._must_cancel:
                 # Task is cancelled right before coro stops.
                 self._must_cancel = False
@@ -240,18 +257,23 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
             else:
                 super().set_result(exc.value)
         except exceptions.CancelledError as exc:
+            # 协程主动响应取消，设置 Task 为取消状态。
             # Save the original exception so we can chain it later.
             self._cancelled_exc = exc
             super().cancel()  # I.e., Future.cancel(self).
         except (KeyboardInterrupt, SystemExit) as exc:
+            # 设置异常并重新抛出。
             super().set_exception(exc)
             raise
         except BaseException as exc:
+            # 设置 Task 异常。
             super().set_exception(exc)
         else:
+            # 没有抛出异常时执行
             blocking = getattr(result, '_asyncio_future_blocking', None)
             if blocking is not None:
                 # Yielded Future must come from Future.__iter__().
+                # 协程 yield/await 了一个 Future/Task，比如函数内调用了await asyncio.sleep(1)
                 if futures._get_loop(result) is not self._loop:
                     new_exc = RuntimeError(
                         f'Task {self!r} got Future '
@@ -260,15 +282,19 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
                         self.__step, new_exc, context=self._context)
                 elif blocking:
                     if result is self:
+                        # 检查是否属于同一个事件循环。如果是自身，抛异常。
                         new_exc = RuntimeError(
                             f'Task cannot await on itself: {self!r}')
                         self._loop.call_soon(
                             self.__step, new_exc, context=self._context)
                     else:
+                        # 否则，注册 __wakeup回调，等待 Future 完成后继续推进 Task。
+                        # 即等待asyncio.sleep(1)完成
                         result._asyncio_future_blocking = False
                         result.add_done_callback(
                             self.__wakeup, context=self._context)
                         self._fut_waiter = result
+                        # 如果有取消请求，尝试取消等待的 Future。
                         if self._must_cancel:
                             if self._fut_waiter.cancel(
                                     msg=self._cancel_message):
@@ -282,6 +308,10 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
 
             elif result is None:
                 # Bare yield relinquishes control for one event loop iteration.
+                # 当协程体内执行了 yield 或 await asyncio.sleep(0) 这类操作时，result 会是 None。
+                # 语义是“让出事件循环一次”，即本轮事件循环不再推进该协程，等下一个事件循环周期再继续。
+                # 把 Task 的下一步推进（__step）重新调度到事件循环的下一个“就绪队列”中。
+                # 这样可以实现“协程主动让出执行权”，让事件循环有机会处理其他任务、I/O 等，提升并发性和响应性。
                 self._loop.call_soon(self.__step, context=self._context)
             elif inspect.isgenerator(result):
                 # Yielding a generator is just wrong.
@@ -296,10 +326,13 @@ class Task(futures._PyFuture):  # Inherit Python Task implementation
                 self._loop.call_soon(
                     self.__step, new_exc, context=self._context)
         finally:
+            # 退出当前 Task 上下文
+            # 清理引用，便于垃圾回收。
             _leave_task(self._loop, self)
             self = None  # Needed to break cycles when an exception occurs.
 
     def __wakeup(self, future):
+        # Future 完成时唤醒 Task，继续推进协程。
         try:
             future.result()
         except BaseException as exc:
@@ -607,6 +640,7 @@ async def sleep(delay, result=None):
         h.cancel()
 
 
+# wrm：封装使用时传入的对象
 def ensure_future(coro_or_future, *, loop=None):
     """Wrap a coroutine or an awaitable in a future.
 
@@ -616,12 +650,26 @@ def ensure_future(coro_or_future, *, loop=None):
 
 
 def _ensure_future(coro_or_future, *, loop=None):
+    # async def a(): ...；a()是协程对象（coroutine object），不是 Future，也不是 Task。
+    # await a() 只能在另一个协程或 Task 里使用，不能单独传递给 ensure_future。
+    # await a() 的本质是“等待协程 a() 执行完毕并返回结果”，它不是一个对象，而是语法糖。
+
+    # task1 = asyncio.ensure_future(a())  # 直接传协程对象，task1 是 Task 实例，背后使用create_task包装
+    # task2 = asyncio.ensure_future(asyncio.create_task(a()))  # 直接返回 task2，不再包装
+    # task3 = asyncio.ensure_future(asyncio.get_event_loop().create_future())  # 直接返回 fut，不再包装
+    # asyncio.ensure_future(await a())  # 错误，await a() 不是对象，不能传递
+
+    # Future：表示一个“未来可用”的结果，底层实现了 __await__，可以被 await。
+    # Task：是 Future 的子类，专门用于调度和驱动协程对象的执行。Task 会自动把协程推进（send/throw），直到完成。
+
+    # 如果参数本身就是 Future（或 Task），直接返回，且确保 loop 一致。
     if futures.isfuture(coro_or_future):
         if loop is not None and loop is not futures._get_loop(coro_or_future):
             raise ValueError('The future belongs to a different loop than '
                             'the one specified as the loop argument')
         return coro_or_future
     called_wrap_awaitable = False
+    # 如果不是协程对象，但实现了 __await__，则用 _wrap_awaitable 包装成协程。
     if not coroutines.iscoroutine(coro_or_future):
         if inspect.isawaitable(coro_or_future):
             coro_or_future = _wrap_awaitable(coro_or_future)
@@ -633,13 +681,18 @@ def _ensure_future(coro_or_future, *, loop=None):
     if loop is None:
         loop = events._get_event_loop(stacklevel=4)
     try:
+        # 用事件循环的 create_task 方法将协程包装为 Task 并调度执行。
+        # 上面的a()
+        # 子类如_UnixSelectorEventLoop，其实最终用的BaseEventLoop.create_task
         return loop.create_task(coro_or_future)
-    except RuntimeError: 
+    except RuntimeError:
+        # 如果创建 Task 失败且不是包装过的 awaitable，则关闭协程对象，防止资源泄漏。
         if not called_wrap_awaitable:
             coro_or_future.close()
         raise
 
 
+# 该装饰器将函数标记为“原生协程”，使其可以被 yield from、await 等语法正确识别和调度。
 @types.coroutine
 def _wrap_awaitable(awaitable):
     """Helper for asyncio.ensure_future().
@@ -647,6 +700,28 @@ def _wrap_awaitable(awaitable):
     Wraps awaitable (an object with __await__) into a coroutine
     that will later be wrapped in a Task by ensure_future().
     """
+    # 将任意实现了 __await__ 的对象包装为一个标准协程对象。
+    # 这样可以让事件循环像调度普通协程一样调度自定义 awaitable 对象。
+
+    # 如：
+    # class MyAwaitable:
+    #     def __await__(self):
+    #         # 必须返回一个迭代器
+    #         yield from asyncio.sleep(1).__await__()
+    #         return "done"
+    # async def main():
+    #     result = await MyAwaitable()
+    #     print(result)  # 输出 "done"
+
+    # __await__ 的设计初衷之一，就是让原本不是用 async/await 语法定义的对象，
+    # 通过实现 __await__ 方法，最小改动即可兼容 Python 的异步等待协议。这样你可以：
+    # 1. 保留原有的同步/生成器实现，只需补充 __await__，就能让对象支持 await。
+    # 2. 让已有的同步类、第三方库、底层原语等无需大幅重构即可融入 asyncio 生态。
+
+    # 普通对象，能被await
+    # asyncio 的很多底层对象（如 Future、Task、Event、Lock 等）本身不是用 async def 定义的协程函数，而是普通类。
+    # 它们通过实现 __await__，让实例可以被 await，从而与协程语法兼容。例如：
+    # 如： future = asyncio.Future();await future  # Future 实现了 __await__，所以可以被 await
     return (yield from awaitable.__await__())
 
 _wrap_awaitable._is_coroutine = _is_coroutine

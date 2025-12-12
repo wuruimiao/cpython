@@ -50,17 +50,24 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
         super().__init__()
 
         if selector is None:
+            # 未指定 selector，则自动选择平台最优的 selector
+            # （如 Linux 下为 epoll，macOS 下为 kqueue，Windows 下为 select）。
             selector = selectors.DefaultSelector()
         logger.debug('Using selector: %s', selector.__class__.__name__)
         self._selector = selector
+        # 创建一对 socket，用于事件循环自唤醒（如跨线程通知、信号处理等场景）。
         self._make_self_pipe()
+        # 管理所有活跃的 transport 对象。
         self._transports = weakref.WeakValueDictionary()
 
+    # 支持的协议
+    # socket
     def _make_socket_transport(self, sock, protocol, waiter=None, *,
                                extra=None, server=None):
         return _SelectorSocketTransport(self, sock, protocol, waiter,
                                         extra, server)
 
+    # ssl
     def _make_ssl_transport(
             self, rawsock, protocol, sslcontext, waiter=None,
             *, server_side=False, server_hostname=None,
@@ -74,12 +81,15 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
                                  extra=extra, server=server)
         return ssl_protocol._app_transport
 
+    # udp
     def _make_datagram_transport(self, sock, protocol,
                                  address=None, waiter=None, extra=None):
         return _SelectorDatagramTransport(self, sock, protocol,
                                           address, waiter, extra)
 
     def close(self):
+        # 关闭 selector、唤醒管道、所有 transport
+        # 不能在事件循环运行时关闭。
         if self.is_running():
             raise RuntimeError("Cannot close a running event loop")
         if self.is_closed():
@@ -99,11 +109,15 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
         self._internal_fds -= 1
 
     def _make_self_pipe(self):
+        # 初始化时，创建自唤醒 socket 对，其仅用于事件循环内部通信，不用于网络通信。
         # A self-socket, really. :-)
         self._ssock, self._csock = socket.socketpair()
+        # 读写端都设置为非阻塞，确保事件循环不会被阻塞。
         self._ssock.setblocking(False)
         self._csock.setblocking(False)
         self._internal_fds += 1
+        # 将读端 socket 的 fd 注册到 selector，绑定回调 _read_from_self。
+        # 这样当有数据写入 csock 时，事件循环会被唤醒并调用 _read_from_self。
         self._add_reader(self._ssock.fileno(), self._read_from_self)
 
     def _process_self_data(self, data):
@@ -127,11 +141,15 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
         # running.  Guard for self._csock being None or closed.  When
         # a socket is closed, send() raises OSError (with errno set to
         # EBADF, but let's not rely on the exact error code).
+        # 由于 _write_to_self 可能被其他线程调用（如跨线程唤醒事件循环），
+        # 首先判断 self._csock 是否为 None，防止在事件循环关闭后误用。
         csock = self._csock
         if csock is None:
             return
 
         try:
+            # 向 csock 写入一个字节（b'\0'），只要写入任意数据即可唤醒 selector 监听的 ssock。
+            # 这会导致 selector 检测到 ssock 可读，从而唤醒事件循环主循环。
             csock.send(b'\0')
         except OSError:
             if self._debug:
@@ -249,6 +267,8 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
                     f'File descriptor {fd!r} is used by transport '
                     f'{transport!r}')
 
+    # 事件注册与回调，将 fd 与回调绑定到 selector
+    # 事件发生时，selector 通知事件循环，循环调度对应回调。
     def _add_reader(self, fd, callback, *args):
         self._check_closed()
         handle = events.Handle(callback, args, self, None)
@@ -345,6 +365,10 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
         self._ensure_fd_no_transport(fd)
         return self._remove_writer(fd)
 
+    # 事件注册与回调，结束
+
+    # 典型异步 I/O 方法
+    # 底层通过 selector 注册回调，I/O 就绪时恢复协程。
     async def sock_recv(self, sock, n):
         """Receive data from the socket.
 
@@ -598,14 +622,22 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
             self._transports[transp._sock_fd] = transp
 
     def _process_events(self, event_list):
+        # event_list 是 selector.select(timeout) 返回的所有就绪事件，
+        # 每个元素是 (SelectorKey, mask)。
         for key, mask in event_list:
+            # key.fileobj 是文件描述符（fd），key.data 是 (reader, writer) 句柄。
+            # reader/writer 通过上面的 _add_reader ..等加入
             fileobj, (reader, writer) = key.fileobj, key.data
             if mask & selectors.EVENT_READ and reader is not None:
+                # 处理可读事件
                 if reader._cancelled:
+                    # 若 reader 已被取消，则移除该 fd 的读事件。
                     self._remove_reader(fileobj)
                 else:
+                    # 否则，将 reader 加入事件循环的 ready 队列，等待本轮执行。
                     self._add_callback(reader)
             if mask & selectors.EVENT_WRITE and writer is not None:
+                # 处理可写事件
                 if writer._cancelled:
                     self._remove_writer(fileobj)
                 else:

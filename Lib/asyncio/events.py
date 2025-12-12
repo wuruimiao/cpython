@@ -77,10 +77,16 @@ class Handle:
 
     def _run(self):
         try:
+            # 上下文安全执行回调
+            # 在注册时捕获的 contextvars 上下文中执行回调函数及其参数。
+            # 这样保证了异步任务的上下文隔离和变量传递。
             self._context.run(self._callback, *self._args)
         except (SystemExit, KeyboardInterrupt):
+            # 直接向上传递（不中断主流程）。
             raise
         except BaseException as exc:
+            # 其他异常被捕获，构造详细的异常上下文（包括回调源、参数、堆栈等），
+            # 并通过事件循环的 call_exception_handler 统一处理和日志记录。
             cb = format_helpers._format_callback_source(
                 self._callback, self._args)
             msg = f'Exception in callback {cb}'
@@ -92,6 +98,7 @@ class Handle:
             if self._source_traceback:
                 context['source_traceback'] = self._source_traceback
             self._loop.call_exception_handler(context)
+        # 帮助垃圾回收，防止异常时的循环引用。
         self = None  # Needed to break cycles when an exception occurs.
 
 
@@ -670,6 +677,7 @@ class BaseDefaultEventLoopPolicy(AbstractEventLoopPolicy):
         You must call set_event_loop() to make this the current event
         loop.
         """
+        # 这里 _loop_factory 是一个工厂方法，返回具体的事件循环实例。
         return self._loop_factory()
 
 
@@ -688,6 +696,9 @@ class _RunningLoop(threading.local):
     loop_pid = (None, None)
 
 
+# 加载即初始化，但都是None
+# 直到时间循环开始运行时，（如 loop.run_forever() 或 loop.run_until_complete() 内部）
+# 调用_set_running_loop(loop)，真正设置为事件循环对象
 _running_loop = _RunningLoop()
 
 
@@ -710,6 +721,7 @@ def _get_running_loop():
     This function is thread-specific.
     """
     # NOTE: this function is implemented in C (see _asynciomodule.c)
+    # _running_loop 是一个线程局部变量（threading.local），存储了当前线程的事件循环和进程 id。
     running_loop, pid = _running_loop.loop_pid
     if running_loop is not None and pid == os.getpid():
         return running_loop
@@ -729,6 +741,8 @@ def _init_event_loop_policy():
     global _event_loop_policy
     with _lock:
         if _event_loop_policy is None:  # pragma: no branch
+            # 默认策略为 DefaultEventLoopPolicy
+            # 实际实现通常在 Lib/asyncio/unix_events.py 或 windows_events.py。
             from . import DefaultEventLoopPolicy
             _event_loop_policy = DefaultEventLoopPolicy()
 
@@ -778,6 +792,7 @@ def set_event_loop(loop):
     get_event_loop_policy().set_event_loop(loop)
 
 
+# 调用当前事件循环策略（policy）的 new_event_loop() 方法，返回一个新的事件循环对象
 def new_event_loop():
     """Equivalent to calling get_event_loop_policy().new_event_loop()."""
     return get_event_loop_policy().new_event_loop()

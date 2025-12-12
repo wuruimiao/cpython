@@ -79,6 +79,7 @@ class _UnixSelectorEventLoop(selector_events.BaseSelectorEventLoop):
                 self._signal_handlers.clear()
 
     def _process_self_data(self, data):
+        # 自唤醒 socket 对收到数据时被调用
         for signum in data:
             if not signum:
                 # ignore null bytes written by _write_to_self()
@@ -1414,6 +1415,7 @@ class ThreadedChildWatcher(AbstractChildWatcher):
 
 class _UnixDefaultEventLoopPolicy(events.BaseDefaultEventLoopPolicy):
     """UNIX event loop policy with a watcher for child processes."""
+    # Unix系统，用于创建事件循环的默认策略，new_event_loop里需要的工厂方法
     _loop_factory = _UnixSelectorEventLoop
 
     def __init__(self):

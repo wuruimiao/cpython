@@ -4,7 +4,7 @@ from . import coroutines
 from . import events
 from . import tasks
 
-
+# wrm：入口1
 def run(main, *, debug=None):
     """Execute the coroutine and return the result.
 
@@ -33,18 +33,24 @@ def run(main, *, debug=None):
         raise RuntimeError(
             "asyncio.run() cannot be called from a running event loop")
 
+    # 参数main要求必须是一个协程对象，且不能在已有事件循环中调用（避免嵌套）。
     if not coroutines.iscoroutine(main):
         raise ValueError("a coroutine was expected, got {!r}".format(main))
 
+    # 创建新的事件循环，注册为当前线程的事件循环
+    # 根据策略生成，默认生成器见 _UnixSelectorEventLoop ，背后是多路复用处理器，处理多种fd
     loop = events.new_event_loop()
     try:
         events.set_event_loop(loop)
         if debug is not None:
             loop.set_debug(debug)
+        # 执行协程，直到其结束并返回结果。
         return loop.run_until_complete(main)
     finally:
         try:
+            # 关闭前先取消所有挂起任务
             _cancel_all_tasks(loop)
+            # 执行异步生成器、默认执行器的清理收尾。
             loop.run_until_complete(loop.shutdown_asyncgens())
             loop.run_until_complete(loop.shutdown_default_executor())
         finally:
